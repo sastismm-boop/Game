@@ -49,16 +49,24 @@ class ScreenBotService : Service() {
     private var capW = 270
     private var capH = 585
 
+    // Frame-to-frame motion buffer
+    private var prevLuma: ByteArray? = null
+    private var hasPrevFrame = false
+
     @Volatile private var running = false
     private var targetScore = 50
     private var paddleRatio = 0.83f
 
-    // Tracking state
+    // Tracking & physics state
     private var prevX = -1f
     private var prevY = -1f
     private var prevTimeNs = 0L
+    private var lastCapX = -1
+    private var lastCapY = -1
+    private var lastSeenMs = 0L
     private var vx = 0f
     private var vy = 0f
+    private var smoothTargetX = -1f
     private var bounces = 0
     private var wasFallingLow = false
     private var lastBounceMs = 0L
@@ -66,14 +74,14 @@ class ScreenBotService : Service() {
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
-        startForegroundNotification()
-
         val resultCode = intent?.getIntExtra("resultCode", 0) ?: 0
         @Suppress("DEPRECATION")
         val resultData: Intent? = intent?.getParcelableExtra("data")
         targetScore = (intent?.getIntExtra("targetScore", 50) ?: 50).coerceAtLeast(1)
         val pct = (intent?.getIntExtra("paddlePct", 83) ?: 83).coerceIn(65, 95)
         paddleRatio = pct / 100f
+
+        startForegroundNotification()
 
         if (resultData == null) {
             stopSelf()
@@ -83,6 +91,7 @@ class ScreenBotService : Service() {
         wm = getSystemService(Context.WINDOW_SERVICE) as WindowManager
         readScreenSize()
         showFloatingOverlay()
+        statusText?.text = "0 / $targetScore"
         startCapture(resultCode, resultData)
 
         return START_NOT_STICKY
@@ -121,6 +130,8 @@ class ScreenBotService : Service() {
         }
         capW = (screenW / scale).coerceAtLeast(100)
         capH = (screenH / scale).coerceAtLeast(100)
+        prevLuma = ByteArray(((capW + 1) / 2) * ((capH + 1) / 2))
+        hasPrevFrame = false
     }
 
     private fun showFloatingOverlay() {
@@ -149,8 +160,14 @@ class ScreenBotService : Service() {
                     bounces = 0
                     wasFallingLow = false
                     prevX = -1f
+                    prevY = -1f
+                    lastCapX = -1
+                    lastCapY = -1
+                    lastSeenMs = 0L
+                    smoothTargetX = -1f
                     vx = 0f
                     vy = 0f
+                    hasPrevFrame = false
                     text = "STOP"
                     statusText?.text = "0 / $targetScore"
                 } else {
@@ -186,6 +203,11 @@ class ScreenBotService : Service() {
     }
 
     private fun startCapture(resultCode: Int, data: Intent) {
+        virtualDisplay?.release()
+        imageReader?.close()
+        mediaProjection?.stop()
+        bgThread?.quitSafely()
+
         bgThread = HandlerThread("BotVision").apply { start() }
         bgHandler = Handler(bgThread!!.looper)
 
@@ -226,20 +248,24 @@ class ScreenBotService : Service() {
         val pixelStride = plane.pixelStride
         val rowStride = plane.rowStride
 
-        // Top 22% (overlay + score text) aur paddle area skip karo
-        val yStart = (capH * 0.22f).toInt()
-        val yEnd = (capH * (paddleRatio - 0.05f)).toInt().coerceAtLeast(yStart + 40)
+        val yStart = (capH * 0.18f).toInt()
+        val yEnd = (capH * (paddleRatio - 0.035f)).toInt().coerceAtLeast(yStart + 40)
 
-        // 1. Dynamic Background Color (left & right edge median)
-        val samples = 20
+        // Score text zone (top-center): yahan static text ignore hoga, sirf moving emoji track hoga
+        val scoreZoneYEnd = (capH * 0.34f).toInt()
+        val scoreZoneXStart = (capW * 0.24f).toInt()
+        val scoreZoneXEnd = (capW * 0.76f).toInt()
+
+        // 1. Dynamic Background Color (left & right edges median — 24 samples)
+        val samples = 24
         val rArr = IntArray(samples)
         val gArr = IntArray(samples)
         val bArr = IntArray(samples)
-        val stepY = max(1, (yEnd - yStart) / 10)
+        val stepY = max(1, (yEnd - yStart) / 12)
         var sIdx = 0
-        for (i in 0 until 10) {
+        for (i in 0 until 12) {
             val sy = yStart + i * stepY
-            for (sx in intArrayOf(6, capW - 7)) {
+            for (sx in intArrayOf(5, capW - 6)) {
                 val off = sy * rowStride + sx * pixelStride
                 if (off + 2 < bufLimit && sIdx < samples) {
                     rArr[sIdx] = buf.get(off).toInt() and 0xFF
@@ -256,45 +282,99 @@ class ScreenBotService : Service() {
         val bgG = gArr[samples / 2]
         val bgB = bArr[samples / 2]
 
-        // 2. Fast Grid Density Peak Detection (emoji isolation)
+        // 2. Motion + Color Hybrid Grid Detection
         val cell = 12
         val gridW = (capW / cell) + 1
         val gridH = (capH / cell) + 1
-        val grid = IntArray(gridW * gridH)
+        val colorGrid = IntArray(gridW * gridH)
+        val motionGrid = IntArray(gridW * gridH)
+
+        val lumaBuf = prevLuma ?: ByteArray(((capW + 1) / 2) * ((capH + 1) / 2)).also { prevLuma = it }
+        val halfW = (capW + 1) / 2
+
+        var scannedPixels = 0
+        var movedPixels = 0
 
         var y = yStart
         while (y < yEnd) {
             val rowOff = y * rowStride
             val gy = y / cell
+            val hy = (y shr 1) * halfW
             var x = 4
             while (x < capW - 4) {
                 val off = rowOff + x * pixelStride
                 if (off + 2 < bufLimit) {
-                    val dr = abs((buf.get(off).toInt() and 0xFF) - bgR)
-                    val dg = abs((buf.get(off + 1).toInt() and 0xFF) - bgG)
-                    val db = abs((buf.get(off + 2).toInt() and 0xFF) - bgB)
-                    if (max(dr, max(dg, db)) > 34) {
-                        grid[gy * gridW + (x / cell)]++
+                    val r = buf.get(off).toInt() and 0xFF
+                    val g = buf.get(off + 1).toInt() and 0xFF
+                    val b = buf.get(off + 2).toInt() and 0xFF
+
+                    val luma = (r + g + b) / 3
+                    val lIdx = hy + (x shr 1)
+                    var isMoving = false
+                    if (lIdx < lumaBuf.size) {
+                        if (hasPrevFrame) {
+                            val oldLuma = lumaBuf[lIdx].toInt() and 0xFF
+                            if (abs(luma - oldLuma) > 13) {
+                                isMoving = true
+                                movedPixels++
+                            }
+                        }
+                        lumaBuf[lIdx] = luma.toByte()
+                    }
+                    scannedPixels++
+
+                    val colorDiff = abs(r - bgR) + abs(g - bgG) + abs(b - bgB)
+                    val inScoreTextZone = (y < scoreZoneYEnd && x in scoreZoneXStart..scoreZoneXEnd)
+                    val gIdx = gy * gridW + (x / cell)
+
+                    if (isMoving) {
+                        motionGrid[gIdx]++
+                    }
+                    if (colorDiff > 34 && !inScoreTextZone) {
+                        colorGrid[gIdx]++
                     }
                 }
                 x += 2
             }
             y += 2
         }
+        hasPrevFrame = true
 
-        // Find densest 3x3 grid block
+        // Agar >22% screen ek saath badla (score 10/20/30 color flash), toh is frame mein sirf colorGrid use karo
+        val isBgFlash = scannedPixels > 0 && movedPixels > (scannedPixels * 22 / 100)
+        val motionWeight = if (isBgFlash) 0 else 5
+
+        val nowNs = System.nanoTime()
+        val nowMs = nowNs / 1_000_000L
+        val hasRecentLock = (lastCapX >= 0 && (nowMs - lastSeenMs) < 220L)
+
         var bestGx = -1
         var bestGy = -1
         var bestScore = 0
         val minGy = yStart / cell
         val maxGy = (yEnd / cell).coerceAtMost(gridH - 2)
+
         for (gy in max(1, minGy) until maxGy) {
             for (gx in 1 until (gridW - 1)) {
                 var sum = 0
                 for (dy in -1..1) {
                     val base = (gy + dy) * gridW + gx
-                    sum += grid[base - 1] + grid[base] + grid[base + 1]
+                    sum += colorGrid[base - 1] + colorGrid[base] + colorGrid[base + 1]
+                    if (motionWeight > 0) {
+                        sum += (motionGrid[base - 1] + motionGrid[base] + motionGrid[base + 1]) * motionWeight
+                    }
                 }
+                if (sum <= 0) continue
+
+                // Continuity bonus: pichle frame ke emoji ke paas wale blob ko priority do
+                if (hasRecentLock) {
+                    val cx = gx * cell + cell / 2
+                    val cy = gy * cell + cell / 2
+                    if (abs(cx - lastCapX) < 55 && abs(cy - lastCapY) < 65) {
+                        sum = (sum * 3) / 2
+                    }
+                }
+
                 if (sum > bestScore) {
                     bestScore = sum
                     bestGx = gx
@@ -303,7 +383,7 @@ class ScreenBotService : Service() {
             }
         }
 
-        if (bestScore < 16 || bestGx < 0) return
+        if (bestScore < 14 || bestGx < 0) return
 
         // Exact centroid around peak
         val peakX = bestGx * cell + cell / 2
@@ -326,7 +406,7 @@ class ScreenBotService : Service() {
                     val dr = abs((buf.get(off).toInt() and 0xFF) - bgR)
                     val dg = abs((buf.get(off + 1).toInt() and 0xFF) - bgG)
                     val db = abs((buf.get(off + 2).toInt() and 0xFF) - bgB)
-                    if (max(dr, max(dg, db)) > 34) {
+                    if (dr + dg + db > 30) {
                         sumX += cx
                         sumY += cy
                         count++
@@ -337,27 +417,31 @@ class ScreenBotService : Service() {
             cy += 2
         }
 
-        if (count < 10) return
+        val capCx = if (count >= 6) (sumX.toFloat() / count) else peakX.toFloat()
+        val capCy = if (count >= 6) (sumY.toFloat() / count) else peakY.toFloat()
+        lastCapX = capCx.toInt()
+        lastCapY = capCy.toInt()
+        lastSeenMs = nowMs
 
-        val screenCx = (sumX.toFloat() / count) * scale
-        val screenCy = (sumY.toFloat() / count) * scale
+        val screenCx = capCx * scale
+        val screenCy = capCy * scale
         val paddleY = screenH * paddleRatio
-        val nowNs = System.nanoTime()
-        val nowMs = nowNs / 1_000_000L
 
-        // 3. Velocity + Bounce Counter
+        // 3. Velocity + Instant Bounce Reset + Score Counter
         if (prevX >= 0f) {
             val dt = (nowNs - prevTimeNs) / 1_000_000_000f
-            if (dt in 0.004f..0.2f) {
+            if (dt in 0.004f..0.18f) {
                 val instVx = (screenCx - prevX) / dt
                 val instVy = (screenCy - prevY) / dt
-                vx = 0.65f * instVx + 0.35f * vx
-                vy = 0.65f * instVy + 0.35f * vy
 
-                if (screenCy > screenH * 0.50f && vy > 120f) {
+                // Wall ya paddle bounce pe direction palat'te hi turant reset (zero lag)
+                vx = if (vx * instVx < 0f) instVx else (0.72f * instVx + 0.28f * vx)
+                vy = if (vy * instVy < 0f) instVy else (0.72f * instVy + 0.28f * vy)
+
+                if (screenCy > screenH * 0.45f && vy > 120f) {
                     wasFallingLow = true
                 }
-                if (wasFallingLow && vy < -200f && (nowMs - lastBounceMs) > 220L) {
+                if (wasFallingLow && vy < -160f && (nowMs - lastBounceMs) > 180L) {
                     bounces++
                     lastBounceMs = nowMs
                     wasFallingLow = false
@@ -367,10 +451,13 @@ class ScreenBotService : Service() {
                         statusText?.text = "$currentScore / $targetScore"
                     }
 
-                    // 4. Target Hit -> Dodge & Auto-Out!
+                    // Emoji upar ja raha hai -> safe time pe stroke refresh check karo
+                    BotAccessibilityService.instance?.refreshStrokeIfOld()
+
+                    // 4. Target Hit -> Opposite corner dodge & Auto-Out!
                     if (currentScore >= targetScore) {
                         running = false
-                        val dodgeX = if (screenCx > screenW / 2f) 40f else (screenW - 40f)
+                        val dodgeX = if (screenCx > screenW / 2f) 35f else (screenW - 35f)
                         BotAccessibilityService.instance?.dodgeAndRelease(dodgeX, paddleY)
                         mainHandler.post {
                             toggleBtn?.text = "START"
@@ -385,18 +472,23 @@ class ScreenBotService : Service() {
         prevY = screenCy
         prevTimeNs = nowNs
 
-        // 5. Predict Landing X with Wall Bounce
-        val margin = screenW * 0.08f
-        val targetX = if (vy > 150f) {
+        // 5. Full-Trajectory Landing Prediction (Wall Bounces included)
+        val margin = screenW * 0.07f
+        val rawTargetX = if (vy > 100f) {
             val dist = (paddleY - screenCy).coerceAtLeast(0f)
-            val lookahead = (dist / vy).coerceAtMost(0.18f)
-            reflectX(screenCx + vx * lookahead, margin, screenW - margin)
+            val timeToHit = (dist / vy).coerceIn(0f, 0.65f)
+            reflectX(screenCx + vx * timeToHit, margin, screenW - margin)
         } else {
-            screenCx
+            // Emoji upar ja raha hai toh center ki taraf ready raho
+            screenCx * 0.65f + (screenW * 0.5f) * 0.35f
         }
 
-        val clampedX = targetX.coerceIn(30f, screenW - 30f)
-        BotAccessibilityService.instance?.updateTarget(clampedX, paddleY)
+        val clampedRaw = rawTargetX.coerceIn(30f, screenW - 30f)
+        // Paas aate hi instant snap, door ho toh halka smooth taaki jitter na ho
+        val alpha = if (screenCy > screenH * 0.50f) 0.85f else 0.55f
+        smoothTargetX = if (smoothTargetX < 0f) clampedRaw else (alpha * clampedRaw + (1f - alpha) * smoothTargetX)
+
+        BotAccessibilityService.instance?.updateTarget(smoothTargetX, paddleY)
     }
 
     private fun reflectX(x: Float, minX: Float, maxX: Float): Float {
