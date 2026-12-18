@@ -21,8 +21,10 @@ class BotAccessibilityService : AccessibilityService() {
     @Volatile private var desiredY = 1800f
     @Volatile private var holding = false
     @Volatile private var dodging = false
+    @Volatile private var needsRefresh = false
 
     private var activeStroke: GestureDescription.StrokeDescription? = null
+    private var strokeStartMs = 0L
     private var curX = 540f
     private var curY = 1800f
     private var dispatching = false
@@ -50,17 +52,27 @@ class BotAccessibilityService : AccessibilityService() {
         }
     }
 
+    fun refreshStrokeIfOld() {
+        if (holding && !dodging && activeStroke != null) {
+            if (System.currentTimeMillis() - strokeStartMs > 20_000L) {
+                needsRefresh = true
+            }
+        }
+    }
+
     fun dodgeAndRelease(dodgeX: Float, y: Float) {
         desiredX = dodgeX.coerceAtLeast(10f)
         desiredY = y.coerceAtLeast(10f)
         holding = false
         dodging = true
+        needsRefresh = false
         mainHandler.post { pumpNextStroke() }
     }
 
     fun stopImmediate() {
         holding = false
         dodging = false
+        needsRefresh = false
         mainHandler.post { pumpNextStroke() }
     }
 
@@ -68,13 +80,42 @@ class BotAccessibilityService : AccessibilityService() {
         if (dispatching) return
 
         val stroke = activeStroke
+
+        // Android ke 60-sec continuous gesture limit se bachne ke liye silent reset
+        if (needsRefresh && stroke != null && holding && !dodging) {
+            needsRefresh = false
+            val p = Path().apply {
+                moveTo(curX, curY)
+                lineTo(curX, curY)
+            }
+            val endStroke = stroke.continueStroke(p, 0L, 10L, false)
+            activeStroke = null
+            dispatching = true
+            val ok = dispatchGesture(
+                GestureDescription.Builder().addStroke(endStroke).build(),
+                object : GestureResultCallback() {
+                    override fun onCompleted(g: GestureDescription?) {
+                        dispatching = false
+                        if (holding) pumpNextStroke()
+                    }
+                    override fun onCancelled(g: GestureDescription?) {
+                        dispatching = false
+                        if (holding) pumpNextStroke()
+                    }
+                },
+                null
+            )
+            if (!ok) dispatching = false
+            return
+        }
+
         if (!holding && !dodging) {
             if (stroke != null) {
                 val p = Path().apply {
                     moveTo(curX, curY)
                     lineTo(curX, curY)
                 }
-                val endStroke = stroke.continueStroke(p, 0L, 15L, false)
+                val endStroke = stroke.continueStroke(p, 0L, 12L, false)
                 activeStroke = null
                 dispatching = true
                 val ok = dispatchGesture(
@@ -93,6 +134,7 @@ class BotAccessibilityService : AccessibilityService() {
         var nextX = desiredX
         val nextY = desiredY
         val willContinue = holding && !dodging
+        val stepDuration = if (dodging) 45L else 14L
 
         val nextStroke = if (stroke == null) {
             val startX = nextX
@@ -103,7 +145,8 @@ class BotAccessibilityService : AccessibilityService() {
             }
             curX = endX
             curY = nextY
-            GestureDescription.StrokeDescription(p, 0L, 25L, willContinue)
+            strokeStartMs = System.currentTimeMillis()
+            GestureDescription.StrokeDescription(p, 0L, stepDuration, willContinue)
         } else {
             if (abs(nextX - curX) < 1f && abs(nextY - curY) < 1f) {
                 jitterToggle = !jitterToggle
@@ -113,7 +156,7 @@ class BotAccessibilityService : AccessibilityService() {
                 moveTo(curX, curY)
                 lineTo(nextX, nextY)
             }
-            val s = stroke.continueStroke(p, 0L, 25L, willContinue)
+            val s = stroke.continueStroke(p, 0L, stepDuration, willContinue)
             curX = nextX
             curY = nextY
             s
@@ -139,7 +182,8 @@ class BotAccessibilityService : AccessibilityService() {
                     dispatching = false
                     activeStroke = null
                     if (holding) {
-                        mainHandler.postDelayed({ pumpNextStroke() }, 30L)
+                        // Zero-delay instant recovery
+                        mainHandler.post { pumpNextStroke() }
                     } else {
                         dodging = false
                     }
